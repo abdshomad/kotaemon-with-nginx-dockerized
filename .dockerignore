@@ -1,0 +1,8 @@
+# Keep build context smaller (context is repo root for Dockerfile.kotaemon)
+.git
+.gitmodules
+**/.git
+plan
+.cursor
+# Local secrets at repo root only (do not ignore kotaemon/.env.example — image needs it)
+/.env

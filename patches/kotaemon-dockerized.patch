@@ -1,0 +1,224 @@
+diff --git a/.env.example b/.env.example
+index 7bf9d2d..cb456e2 100644
+--- a/.env.example
++++ b/.env.example
+@@ -5,6 +5,20 @@ OPENAI_API_BASE=https://api.openai.com/v1
+ OPENAI_API_KEY=<YOUR_OPENAI_KEY>
+ OPENAI_CHAT_MODEL=gpt-4o-mini
+ OPENAI_EMBEDDINGS_MODEL=text-embedding-3-large
++# When true, registers OpenAI-compatible chat only (no OpenAI embeddings). Use with vLLM
++# and either USE_LOCAL_EMBEDDINGS + Ollama (see parent docs/embeddings.md) or Google below.
++OPENAI_LLM_ONLY=false
++
++# On-premise embeddings via Ollama (OpenAI-compatible /v1/embeddings)
++USE_LOCAL_EMBEDDINGS=false
++KH_OLLAMA_URL=http://localhost:11434/v1/
++LOCAL_MODEL_EMBEDDINGS=bge-m3
++
++# settings for Google (Gemini chat + embeddings)
++GOOGLE_API_KEY=your-key
++GOOGLE_EMBEDDINGS_MODEL=models/gemini-embedding-2-preview
++# If primary fails (e.g. preview unavailable), retry once with this model; leave empty to disable fallback
++GOOGLE_EMBEDDINGS_FALLBACK_MODEL=models/text-embedding-004
+ 
+ # settings for Azure OpenAI
+ AZURE_OPENAI_ENDPOINT=
+@@ -24,7 +38,7 @@ VOYAGE_API_KEY=<VOYAGE_API_KEY>
+ 
+ # settings for local models
+ LOCAL_MODEL=qwen2.5:7b
+-LOCAL_MODEL_EMBEDDINGS=nomic-embed-text
++LOCAL_MODEL_EMBEDDINGS=bge-m3
+ 
+ # settings for GraphRAG
+ GRAPHRAG_API_KEY=<YOUR_OPENAI_KEY>
+diff --git a/flowsettings.py b/flowsettings.py
+index 8bd6db3..419417c 100644
+--- a/flowsettings.py
++++ b/flowsettings.py
+@@ -143,7 +143,18 @@ if config("AZURE_OPENAI_API_KEY", default="") and config(
+ OPENAI_DEFAULT = "<YOUR_OPENAI_KEY>"
+ OPENAI_API_KEY = config("OPENAI_API_KEY", default=OPENAI_DEFAULT)
+ GOOGLE_API_KEY = config("GOOGLE_API_KEY", default="your-key")
++GOOGLE_DEFAULT = "your-key"
+ IS_OPENAI_DEFAULT = len(OPENAI_API_KEY) > 0 and OPENAI_API_KEY != OPENAI_DEFAULT
++IS_GOOGLE_CONFIGURED = GOOGLE_API_KEY and GOOGLE_API_KEY != GOOGLE_DEFAULT
++# When OPENAI_API_BASE points at vLLM, set OPENAI_LLM_ONLY=true so chat uses vLLM but
++# embeddings are not routed to /v1/embeddings on the same server.
++OPENAI_LLM_ONLY = config("OPENAI_LLM_ONLY", default=False, cast=bool)
++openai_embedding_default = IS_OPENAI_DEFAULT and not OPENAI_LLM_ONLY
++USE_LOCAL_EMBEDDINGS = config("USE_LOCAL_EMBEDDINGS", default=False, cast=bool)
++ollama_embedding_default = OPENAI_LLM_ONLY and USE_LOCAL_EMBEDDINGS
++google_embedding_default = (not openai_embedding_default) and (
++    not IS_OPENAI_DEFAULT or (OPENAI_LLM_ONLY and IS_GOOGLE_CONFIGURED)
++) and not ollama_embedding_default
+ 
+ if OPENAI_API_KEY:
+     KH_LLMS["openai"] = {
+@@ -158,19 +169,20 @@ if OPENAI_API_KEY:
+         },
+         "default": IS_OPENAI_DEFAULT,
+     }
+-    KH_EMBEDDINGS["openai"] = {
+-        "spec": {
+-            "__type__": "kotaemon.embeddings.OpenAIEmbeddings",
+-            "base_url": config("OPENAI_API_BASE", default="https://api.openai.com/v1"),
+-            "api_key": OPENAI_API_KEY,
+-            "model": config(
+-                "OPENAI_EMBEDDINGS_MODEL", default="text-embedding-3-large"
+-            ),
+-            "timeout": 10,
+-            "context_length": 8191,
+-        },
+-        "default": IS_OPENAI_DEFAULT,
+-    }
++    if not OPENAI_LLM_ONLY:
++        KH_EMBEDDINGS["openai"] = {
++            "spec": {
++                "__type__": "kotaemon.embeddings.OpenAIEmbeddings",
++                "base_url": config("OPENAI_API_BASE", default="https://api.openai.com/v1"),
++                "api_key": OPENAI_API_KEY,
++                "model": config(
++                    "OPENAI_EMBEDDINGS_MODEL", default="text-embedding-3-large"
++                ),
++                "timeout": 10,
++                "context_length": 8191,
++            },
++            "default": openai_embedding_default,
++        }
+ 
+ VOYAGE_API_KEY = config("VOYAGE_API_KEY", default="")
+ if VOYAGE_API_KEY:
+@@ -228,6 +240,17 @@ if config("LOCAL_MODEL", default=""):
+         "default": False,
+     }
+ 
++elif USE_LOCAL_EMBEDDINGS:
++    KH_EMBEDDINGS["ollama"] = {
++        "spec": {
++            "__type__": "kotaemon.embeddings.OpenAIEmbeddings",
++            "base_url": KH_OLLAMA_URL,
++            "model": config("LOCAL_MODEL_EMBEDDINGS", default="bge-m3"),
++            "api_key": "ollama",
++        },
++        "default": ollama_embedding_default,
++    }
++
+ # additional LLM configurations
+ KH_LLMS["claude"] = {
+     "spec": {
+@@ -282,13 +305,21 @@ KH_EMBEDDINGS["cohere"] = {
+     },
+     "default": False,
+ }
++_google_emb_fallback = config(
++    "GOOGLE_EMBEDDINGS_FALLBACK_MODEL", default="models/text-embedding-004"
++)
++if isinstance(_google_emb_fallback, str) and not _google_emb_fallback.strip():
++    _google_emb_fallback = None
+ KH_EMBEDDINGS["google"] = {
+     "spec": {
+         "__type__": "kotaemon.embeddings.LCGoogleEmbeddings",
+-        "model": "models/text-embedding-004",
++        "model": config(
++            "GOOGLE_EMBEDDINGS_MODEL", default="models/gemini-embedding-2-preview"
++        ),
+         "google_api_key": GOOGLE_API_KEY,
++        "fallback_model": _google_emb_fallback,
+     },
+-    "default": not IS_OPENAI_DEFAULT,
++    "default": google_embedding_default,
+ }
+ KH_EMBEDDINGS["mistral"] = {
+     "spec": {
+diff --git a/libs/kotaemon/kotaemon/embeddings/langchain_based.py b/libs/kotaemon/kotaemon/embeddings/langchain_based.py
+index 2a77b28..ad49f5f 100644
+--- a/libs/kotaemon/kotaemon/embeddings/langchain_based.py
++++ b/libs/kotaemon/kotaemon/embeddings/langchain_based.py
+@@ -1,7 +1,10 @@
++import logging
+ from typing import Optional
+ 
+ from kotaemon.base import DocumentWithEmbedding, Param
+ 
++_logger = logging.getLogger(__name__)
++
+ from .base import BaseEmbeddings
+ 
+ 
+@@ -231,22 +234,59 @@ class LCGoogleEmbeddings(LCEmbeddingMixin, BaseEmbeddings):
+     )
+     model: str = Param(
+         help="Model name to use (https://ai.google.dev/gemini-api/docs/models/gemini#text-embedding-and-embedding)",  # noqa
+-        default="models/text-embedding-004",
++        default="models/gemini-embedding-2-preview",
+         required=True,
+     )
++    fallback_model: Optional[str] = Param(
++        help="If the primary model fails (e.g. preview unavailable), retry once with this model.",
++        default="models/text-embedding-004",
++    )
+ 
+     def __init__(
+         self,
+-        model: str = "models/text-embedding-004",
++        model: str = "models/gemini-embedding-2-preview",
+         google_api_key: Optional[str] = None,
++        fallback_model: Optional[str] = "models/text-embedding-004",
+         **params,
+     ):
++        self._fallback_model = fallback_model
+         super().__init__(
+             model=model,
+             google_api_key=google_api_key,
+             **params,
+         )
+ 
++    def run(self, text):
++        input_docs = self.prepare_input(text)
++        input_ = [doc.text for doc in input_docs]
++        try:
++            embeddings = self._obj.embed_documents(input_)
++        except Exception as exc:
++            if not self._fallback_model:
++                raise
++            _logger.warning(
++                "Primary Google embedding model %s failed (%s); retrying with %s",
++                self._kwargs.get("model"),
++                exc,
++                self._fallback_model,
++            )
++            self._kwargs["model"] = self._fallback_model
++            self._obj = self._lc_class(**self._kwargs)
++            self._fallback_model = None
++            embeddings = self._obj.embed_documents(input_)
++        return [
++            DocumentWithEmbedding(content=doc, embedding=each_embedding)
++            for doc, each_embedding in zip(input_docs, embeddings)
++        ]
++
++    def dump(self, *args, **kwargs):
++        from theflow.utils.modules import serialize
++
++        out = super().dump(*args, **kwargs)
++        if self._fallback_model is not None:
++            out["fallback_model"] = serialize(self._fallback_model)
++        return out
++
+     def _get_lc_class(self):
+         try:
+             from langchain_google_genai import GoogleGenerativeAIEmbeddings
+diff --git a/libs/ktem/ktem/pages/setup.py b/libs/ktem/ktem/pages/setup.py
+index be5c917..90c43a5 100644
+--- a/libs/ktem/ktem/pages/setup.py
++++ b/libs/ktem/ktem/pages/setup.py
+@@ -271,7 +271,8 @@ class SetupPage(BasePage):
+                     name="google",
+                     spec={
+                         "__type__": "kotaemon.embeddings.LCGoogleEmbeddings",
+-                        "model": "models/text-embedding-004",
++                        "model": "models/gemini-embedding-2-preview",
++                        "fallback_model": "models/text-embedding-004",
+                         "google_api_key": google_api_key,
+                     },
+                     default=True,
